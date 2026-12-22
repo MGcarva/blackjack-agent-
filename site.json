@@ -1,0 +1,28 @@
+{
+  "url": "https://TU-SITIO/blackjack",
+  "headless": false,
+  "user_data_dir": "./browser_profile",
+  "selectors": {
+    "bet_input": "input.bet",
+    "deal_button": "button.deal",
+    "dealer_cards": ".dealer .card",
+    "player_hands": ".player .hand",
+    "hand_cards": ".card",
+    "active_hand": ".player .hand.active",
+    "hit": "button.hit",
+    "stand": "button.stand",
+    "double": "button.double",
+    "split": "button.split",
+    "round_over": ".result, .round-over"
+  },
+  "card_source": "text",
+  "poll_seconds": 0.5,
+  "action_timeout_seconds": 60,
+  "max_bet": 100,
+  "decks": 6,
+  "action_delay_seconds": [
+    0.8,
+    1.8
+  ],
+  "_notas": "card_source: text | aria-label | alt | title | class. Las cartas deben resolverse a A,2-10,J,Q,K."
+}
