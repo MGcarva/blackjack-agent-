@@ -6,6 +6,7 @@ Modos:
   python blackjack_agent.py step                      # partida paso a paso (tú eliges la apuesta)
   python blackjack_agent.py sim -n 10000 --bet 10     # simulación rápida
   python blackjack_agent.py online --config site.json # agente que juega TUS manos en una URL
+  python blackjack_agent.py memoria                   # qué ha aprendido en cada sitio
 
 Reglas del motor: 6 mazos, crupier se planta en 17 blando (S17), BJ paga 3:2,
 Hit/Stand/Double (cualquier 2 cartas, también tras split)/Split (hasta 4 manos,
@@ -18,11 +19,15 @@ Revisa los términos de uso del sitio: muchos prohíben automatización.
 """
 import argparse
 import json
+import os
 import random
 import re
 import sys
+import time
 from collections import Counter
 from dataclasses import dataclass, field
+
+from learning import Memory, profile_name
 
 # --------------------------------------------------------------------------
 # Estrategia básica (S17, 4-8 mazos, DAS). Columnas: crupier 2..9,10,A
@@ -43,21 +48,23 @@ HARD = {
     14: _row("S S S S S H H H H H"),
     13: _row("S S S S S H H H H H"),
     12: _row("H H S S S H H H H H"),
-    11: _row("D D D D D D D D D D"),
+    11: _row("D D D D D D D D D H"),
     10: _row("D D D D D D D D H H"),
     9: _row("H D D D D H H H H H"),
     8: _row("H H H H H H H H H H"),
 }
 SOFT = {  # total blando (A,9 = 20 ...)
     20: _row("S S S S S S S S S S"),
-    19: _row("S S S S Ds S S S S S"),
-    18: _row("Ds Ds Ds Ds Ds S S H H H"),
+    19: _row("S S S S S S S S S S"),
+    18: _row("S Ds Ds Ds Ds S S H H H"),
     17: _row("H D D D D H H H H H"),
     16: _row("H H D D D H H H H H"),
     15: _row("H H D D D H H H H H"),
     14: _row("H H H D D H H H H H"),
     13: _row("H H H D D H H H H H"),
 }
+# Celdas que cambian si el crupier PIDE con 17 blando (H17): (blanda, total, crupier)
+H17_CHANGES = {(False, 11, "A"): "D", (True, 19, "6"): "Ds", (True, 18, "2"): "Ds"}
 PAIRS = {  # valor de cada carta (A=11, figuras=10)
     11: _row("P P P P P P P P P P"),
     10: _row("S S S S S S S S S S"),
@@ -95,7 +102,7 @@ def up_key(card):
     return "A" if card == "A" else str(card_val(card))
 
 
-def basic_strategy(cards, dealer_up, can_double=True, can_split=True):
+def basic_strategy(cards, dealer_up, can_double=True, can_split=True, h17=False):
     """Devuelve 'H','S','D' o 'P'."""
     up = up_key(dealer_up)
     total, soft = hand_total(cards)
@@ -109,6 +116,8 @@ def basic_strategy(cards, dealer_up, can_double=True, can_split=True):
             act = SOFT[max(13, total)][up] if total >= 13 else "H"
         else:
             act = HARD[17 if total >= 17 else max(8, total)][up]
+        if h17:
+            act = H17_CHANGES.get((soft, total, up), act)
     if act == "P" and not can_split:
         act = HARD[17 if total >= 17 else max(8, total)][up] if not soft else SOFT.get(total, HARD[17])[up]
     if act == "D":
@@ -119,10 +128,7 @@ def basic_strategy(cards, dealer_up, can_double=True, can_split=True):
 
 
 # --------------------------------------------------------------------------
-# Motor
-# --------------------------------------------------------------------------
-# --------------------------------------------------------------------------
-# Aprendizaje: desviaciones de la estrategia básica según el True Count
+# Aprendizaje por simulación: desviaciones de la estrategia básica según el True Count
 # --------------------------------------------------------------------------
 import math
 
@@ -146,6 +152,34 @@ def make_decider(overrides):
     if not overrides:
         return None
     return lambda c, u, d, sp, tc, h: policy_action(c, u, d, sp, tc, overrides)
+
+
+def memory_decider(mem):
+    """Decide con lo aprendido en esa mesa; si no hay motivo para cambiar, usa la tabla."""
+    def decide(cards, up, can_d, can_s, tc, h=None):
+        return mem.choose([card_val(c) for c in cards], card_val(up), bool(can_d), bool(can_s), tc,
+                          lambda h17: basic_strategy(cards, up, can_d, can_s, h17))
+    return decide
+
+
+def attach_memory(g, a, name):
+    """Conecta la memoria a una partida local, salvo --policy o --no-memory."""
+    if a.policy or a.no_memory:
+        g.decider = make_decider(load_policy(a.policy))
+        return None
+    mem = Memory(name, a.memory)
+    g.decider = memory_decider(mem)
+
+    def on_round(hands, dealer, out, bet):
+        vals = [[card_val(c) for c in h.cards] for h in hands]
+        dv = [card_val(c) for c in dealer]
+        played = any(hand_total(h.cards)[0] <= 21 for h in hands) and out[0][0] != "blackjack"
+        news = mem.learn([v for h in vals for v in h] + dv, dv, played,
+                         [r for r, _ in out], sum(n for _, n in out) / bet, {"hands": vals, "bet": bet})
+        for x in news:
+            print("  [aprendido]", x)
+    g.on_round = on_round
+    return mem
 
 
 def load_policy(path):
@@ -330,13 +364,15 @@ class Hand:
 
 
 class Game:
-    def __init__(self, bankroll=1000, decks=6, seed=None, counting=False, verbose=False):
+    def __init__(self, bankroll=1000, decks=6, seed=None, counting=False, verbose=False, h17=False):
+        self.h17 = h17
         self.bankroll = bankroll
         self.shoe = Shoe(decks, rng=random.Random(seed))
         self.counting = counting
         self.verbose = verbose
         self.decider = None      # f(cards, up, can_d, can_s, tc, hand) -> acción
         self.on_result = None    # f(decisiones, unidades_netas) -> None
+        self.on_round = None     # f(manos, crupier, resultados, apuesta) -> None
 
     def log(self, *a):
         if self.verbose:
@@ -344,6 +380,12 @@ class Game:
 
     def play_round(self, bet):
         """Juega una ronda completa; devuelve lista de resultados [(res, neto)]."""
+        hands, dealer, out = self._play(bet)
+        if self.on_round is not None:
+            self.on_round(hands, dealer, out, bet)
+        return out
+
+    def _play(self, bet):
         sh = self.shoe
         if sh.need_shuffle():
             sh._reshuffle()
@@ -365,13 +407,13 @@ class Game:
             self.log(f"  Crupier: {dealer}")
             if p_bj and d_bj:
                 self.bankroll += bet
-                return [("push", 0)]
+                return [p], dealer, [("push", 0)]
             if p_bj:
                 self.bankroll += bet * 2.5
                 self.log("  ¡Blackjack!")
-                return [("blackjack", bet * 1.5)]
+                return [p], dealer, [("blackjack", bet * 1.5)]
             self.log("  Crupier tiene Blackjack")
-            return [("loss", -bet)]
+            return [p], dealer, [("loss", -bet)]
 
         hands = [p]
         i = 0
@@ -423,7 +465,7 @@ class Game:
         if live:
             while True:
                 t, soft = hand_total(dealer)
-                if t >= 17:  # S17: se planta en 17 duro y blando
+                if t >= 17 and not (self.h17 and soft and t == 17):
                     break
                 dealer.append(sh.draw())
         dt = hand_total(dealer)[0]
@@ -445,7 +487,7 @@ class Game:
                 self.on_result(h.decisions, net / bet)
             self.log(f"  Mano {pt}: {res} ({net:+.2f})")
             out.append((res, net))
-        return out
+        return hands, dealer, out
 
 
 # --------------------------------------------------------------------------
@@ -522,7 +564,7 @@ def ask_float(prompt, default=None):
 
 def mode_step(a):
     g = Game(a.bankroll, a.decks, a.seed, a.counting, verbose=True)
-    g.decider = make_decider(load_policy(a.policy))
+    mem = attach_memory(g, a, "local")
     start = g.bankroll
     stats, curve, wagered = Counter(), [g.bankroll], 0.0
     print(f"Saldo inicial: {g.bankroll}. Escribe 'q' para salir.")
@@ -544,6 +586,8 @@ def mode_step(a):
         wagered += bet
         curve.append(g.bankroll)
     print_summary(g, stats, wagered, start, curve, {})
+    if mem:
+        print("\n" + mem.report())
 
 
 def mode_sim(a):
@@ -576,22 +620,193 @@ EXAMPLE_CONFIG = {
     "action_timeout_seconds": 60,
     "max_bet": 100,
     "decks": 6,
+    "shuffle_every_round": True,
+    "dealer_hits_soft_17": False,
+    "frame": "",
     "action_delay_seconds": [0.8, 1.8],
     "_notas": "card_source: text | aria-label | alt | title | class. "
-              "Las cartas deben resolverse a A,2-10,J,Q,K."
+              "Las cartas deben resolverse a A,2-10,J,Q,K. "
+              "frame: selector del iframe si la mesa está dentro de uno. "
+              "shuffle_every_round: true si barajan en cada mano (lo normal en juegos gratis)."
 }
 
 
+RANK_WORDS = {"ACE": "A", "KING": "K", "QUEEN": "Q", "JACK": "J", "TEN": "10", "NINE": "9", "EIGHT": "8",
+              "SEVEN": "7", "SIX": "6", "FIVE": "5", "FOUR": "4", "THREE": "3", "TWO": "2",
+              "AS": "A", "REY": "K", "REINA": "Q", "JOTA": "J", "DIEZ": "10", "NUEVE": "9", "OCHO": "8",
+              "SIETE": "7", "SEIS": "6", "CINCO": "5", "CUATRO": "4", "TRES": "3", "DOS": "2"}
+
+
 def parse_rank(raw):
+    """Rango de una carta, o None si está tapada o no se entiende (nunca adivina)."""
     if not raw:
         return None
-    raw = raw.strip().upper()
-    m = re.search(r"\b(10|[2-9]|A|J|Q|K)\b", raw) or re.search(r"(10|[2-9]|A|J|Q|K)", raw)
-    if m:
-        return m.group(1)
-    for w, r in (("ACE", "A"), ("KING", "K"), ("QUEEN", "Q"), ("JACK", "J"), ("TEN", "10")):
-        if w in raw:
-            return r
+    toks = re.findall(r"[A-Z]+|\d+", raw.strip().upper())
+    for t in toks:
+        if t in RANK_WORDS:
+            return RANK_WORDS[t]
+    for t in toks:
+        if t in RANK_VALUE:
+            return t
+    for t in re.findall(r"[A-Z0-9]+", raw.upper()):  # códigos pegados: AS, KH, 10D, H7
+        m = re.fullmatch(r"(10|[2-9TAJQK])[SHDC]|[SHDC](10|[2-9TAJQK])", t)
+        if m:
+            r = m.group(1) or m.group(2)
+            return "10" if r == "T" else r
+    return None
+
+
+def settle(hands, dealer, doubled=()):
+    """Resultados y unidades netas de una ronda leída en pantalla."""
+    dt = hand_total(dealer)[0]
+    d_bj = len(dealer) == 2 and dt == 21
+    res, units = [], 0.0
+    for i, h in enumerate(hands):
+        t, k = hand_total(h)[0], 2 if i in doubled else 1
+        bj = len(hands) == 1 and len(h) == 2 and t == 21
+        if t > 21 or (d_bj and not bj):
+            r, u = "loss", -k
+        elif bj and not d_bj:
+            r, u = "blackjack", 1.5
+        elif dt > 21 or t > dt:
+            r, u = "win", k
+        elif t == dt:
+            r, u = "push", 0
+        else:
+            r, u = "loss", -k
+        res.append(r)
+        units += u
+    return res, units
+
+
+# Lee toda la mesa de una vez: si la página se redibuja a mitad, no se mezclan dos momentos.
+READ_JS = """(body, [S, src]) => {
+  const doc = body.ownerDocument, all = (sel, el) => sel ? [...(el || doc).querySelectorAll(sel)] : [];
+  const raw = c => src === "text" ? c.innerText : c.getAttribute(src);
+  const visible = e => !!e && e.getClientRects().length > 0 && getComputedStyle(e).visibility !== "hidden";
+  const hands = all(S.player_hands), act = all(S.active_hand || S.player_hands)[0];
+  const over = all(S.round_over).find(visible);
+  const ready = {};
+  for (const k of ["hit", "stand", "double", "split"]) {
+    const b = all(S[k])[0];
+    ready[k] = visible(b) && !b.disabled && b.getAttribute("aria-disabled") !== "true";
+  }
+  return {dealer: all(S.dealer_cards).map(raw), hands: hands.map(h => all(S.hand_cards, h).map(raw)),
+          active: act ? [hands.indexOf(act), all(S.hand_cards, act).map(raw)] : null,
+          over: over ? over.innerText : null, ready};
+}"""
+
+
+class Table:
+    """Lee la mesa y pulsa botones usando los selectores CSS de la configuración."""
+
+    def __init__(self, page, cfg):
+        self.S, self.src = cfg["selectors"], cfg.get("card_source", "text")
+        self.root = page.frame_locator(cfg["frame"]) if cfg.get("frame") else page
+
+    def loc(self, name):
+        return self.root.locator(self.S[name])
+
+    def read(self):
+        """Estado de la mesa; las cartas tapadas o ilegibles quedan como None."""
+        r = self.root.locator("body").evaluate(READ_JS, [self.S, self.src])
+        r["dealer"] = [parse_rank(c) for c in r["dealer"]]
+        r["hands"] = [[parse_rank(c) for c in h] for h in r["hands"] if h]
+        if r["active"]:
+            r["active"][1] = [parse_rank(c) for c in r["active"][1]]
+        return r
+
+    def click(self, name):
+        self.loc(name).first.click(timeout=10_000)
+
+
+class LiveCount:
+    """Hi-Lo sobre lo que se ve. Cuenta por ronda el máximo visto de cada rango, así
+    que mover una carta al dividir no la cuenta dos veces."""
+
+    def __init__(self, decks, shuffled_each_round):
+        self.decks, self.off = decks, shuffled_each_round
+        self.reset()
+
+    def reset(self):
+        self.rc = self.seen = 0
+        self.round = Counter()
+
+    def new_round(self):
+        self.round = Counter()
+        if self.off or self.seen > self.decks * 52:  # tuvieron que barajar
+            self.reset()
+
+    def scan(self, dealer, hands):
+        now = Counter(c for h in [dealer, *hands] for c in h if c)
+        new = now - self.round
+        self.round |= now
+        self.rc += sum(HILO[c] * n for c, n in new.items())
+        self.seen += sum(new.values())
+
+    @property
+    def left(self):
+        return max(self.decks * 52 - self.seen, 13) / 52
+
+    @property
+    def tc(self):
+        return 0.0 if self.off else self.rc / self.left
+
+    def line(self):
+        if self.off:
+            return "Conteo desactivado: el sitio baraja en cada ronda (shuffle_every_round)."
+        return (f"Conteo Hi-Lo: RC={self.rc:+d}  TC={self.tc:+.1f}  "
+                f"(cartas vistas {self.seen}, ~{self.left:.1f} mazos restantes)")
+
+
+def play_online_round(table, count, decide, cfg, advice_only=False, before=None):
+    """Juega la ronda ya repartida. `before` es la lectura de la mesa justo antes de repartir.
+    Devuelve (crupier, manos, índices doblados) o None si no se pudo leer el final."""
+    poll, tmo = cfg.get("poll_seconds", 0.5), cfg.get("action_timeout_seconds", 60)
+    dmin, dmax = cfg.get("action_delay_seconds", [0.8, 1.8])
+    fresh = not before or not (before["dealer"] or before["hands"] or before["over"] is not None)
+    t0, last, doubled = time.time(), None, set()
+    while time.time() - t0 < tmo:
+        time.sleep(poll)
+        now = table.read()
+        if not fresh:  # en pantalla siguen las cartas de la ronda anterior
+            fresh = now != before
+            if not fresh:
+                continue
+        dealer, hands, ready = now["dealer"], now["hands"], now["ready"]
+        count.scan(dealer, hands)
+        if now["over"] is not None:
+            time.sleep(poll)  # deja terminar la animación
+            now = table.read()
+            dealer, hands = now["dealer"], now["hands"]
+            count.scan(dealer, hands)
+            print("Ronda terminada:", " ".join((now["over"] or "").split())[:120])
+            if not hands or len(dealer) < 2 or None in dealer or any(None in h or len(h) < 2 for h in hands):
+                print("  Aviso: no pude leer todas las cartas finales; no aprendo de esta ronda.")
+                return None
+            return dealer, hands, doubled
+        up = next((c for c in dealer if c), None)
+        if not now["active"] or not up or not (ready["hit"] or ready["stand"]):
+            continue
+        idx, mine = now["active"]
+        # Con una carta ilegible no se decide: sería jugar con un total equivocado.
+        if len(mine) < 2 or None in mine or hand_total(mine)[0] >= 21:
+            continue
+        state = (idx, tuple(mine), len(hands))
+        if state == last:
+            continue
+        act = decide(mine, up, ready["double"] and len(mine) == 2, ready["split"], count.tc)
+        key = {"H": "hit", "S": "stand", "D": "double", "P": "split"}[act]
+        print(f"Crupier {up} | Tú {mine} ({hand_total(mine)[0]}) -> {key.upper()}")
+        if advice_only:
+            input("  (modo consejo) haz la jugada tú y pulsa ENTER... ")
+        else:
+            time.sleep(random.uniform(dmin, dmax))
+            table.click(key)
+        if act == "D":
+            doubled.add(idx)
+        last, t0 = state, time.time()
+    print("Tiempo agotado esperando el fin de la ronda. Revisa los selectores con --check.")
     return None
 
 
@@ -600,78 +815,50 @@ def mode_online(a):
         from playwright.sync_api import sync_playwright
     except ImportError:
         sys.exit("Falta Playwright: pip install playwright && playwright install chromium")
-    import time
-    cfg = json.load(open(a.config, encoding="utf-8"))
+    with open(a.config, encoding="utf-8") as f:
+        cfg = json.load(f)
     if a.url:
         cfg["url"] = a.url
-    S = cfg["selectors"]
-    src = cfg.get("card_source", "text")
-    poll = cfg.get("poll_seconds", 0.5)
-    tmo = cfg.get("action_timeout_seconds", 60)
     max_bet = cfg.get("max_bet", 100)
-    dmin, dmax = cfg.get("action_delay_seconds", [0.8, 1.8])
+    count = LiveCount(cfg.get("decks", 6), cfg.get("shuffle_every_round", False))
+    mem = None
+    if a.policy or a.no_memory:
+        overrides = load_policy(a.policy)
 
-    def read_card(el):
-        if src == "text":
-            v = el.inner_text()
-        elif src == "class":
-            v = el.get_attribute("class")
-        else:
-            v = el.get_attribute(src)
-        return parse_rank(v)
+        def decide(c, u, d, sp, tc):
+            return policy_action(c, u, d, sp, tc, overrides)
+    else:
+        mem = Memory(profile_name(cfg["url"]), a.memory, cfg.get("dealer_hits_soft_17", False))
+        decide = memory_decider(mem)
+        print(mem.report())
 
-    def read_cards(loc):
-        out = []
-        for i in range(loc.count()):
-            r = read_card(loc.nth(i))
-            if r:
-                out.append(r)
-        return out
-
-    decks = cfg.get("decks", 6)
-    overrides = load_policy(a.policy)
-    counted = set()          # (ronda, zona, índice) ya contados
-    cnt = {"rc": 0, "seen": 0, "round": 0}
-
-    def scan(page):
-        """Cuenta (Hi-Lo) toda carta visible nueva: crupier y todas las manos."""
-        zones = [("d", page.locator(S["dealer_cards"]))]
-        hands = page.locator(S["player_hands"])
-        for h in range(hands.count()):
-            zones.append((f"h{h}", hands.nth(h).locator(S["hand_cards"])))
-        for z, loc in zones:
-            for i in range(loc.count()):
-                k = (cnt["round"], z, i)
-                if k in counted:
-                    continue
-                r = read_card(loc.nth(i))
-                if r:
-                    counted.add(k)
-                    cnt["rc"] += HILO[r]
-                    cnt["seen"] += 1
-
-    def count_line():
-        left = max(decks * 52 - cnt["seen"], 13) / 52
-        return (f"Conteo Hi-Lo: RC={cnt['rc']:+d}  TC={cnt['rc']/left:+.1f}  "
-                f"(cartas vistas {cnt['seen']}, ~{left:.1f} mazos restantes)")
-
+    rounds = 0
     with sync_playwright() as pw:
         ctx = pw.chromium.launch_persistent_context(cfg.get("user_data_dir", "./browser_profile"),
                                                     headless=cfg.get("headless", False))
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         page.goto(cfg["url"])
+        table = Table(page, cfg)
         print("\nInicia sesión / abre la mesa en el navegador. Cuando estés listo, vuelve aquí.")
         input("ENTER para continuar... ")
+        while a.check:
+            for name, sel in cfg["selectors"].items():
+                if sel:
+                    print(f"  {name:13} {table.loc(name).count():3} elemento(s)  {sel}")
+            now = table.read()
+            print(f"  Crupier: {now['dealer']}\n  Manos  : {now['hands']}   (None = tapada o ilegible)")
+            if input("ENTER para volver a leer, 'q' para salir: ").strip().lower() == "q":
+                ctx.close()
+                return
 
-        rounds = 0
         while True:
             # --- APUESTA: siempre la decides tú -------------------------------
-            print("\n" + count_line())
+            print("\n" + count.line())
             s = input(f"Apuesta para la ronda {rounds+1} (número, 'r' = barajaron/reiniciar conteo, 'q' salir): ").strip().lower()
             if s == "q":
                 break
             if s == "r":
-                cnt["rc"] = cnt["seen"] = 0
+                count.reset()
                 print("Conteo reiniciado.")
                 continue
             try:
@@ -679,66 +866,39 @@ def mode_online(a):
             except ValueError:
                 print("Valor inválido.")
                 continue
-            if bet <= 0 or bet > max_bet:
+            if not 0 < bet <= max_bet:
                 print(f"Fuera de rango (max_bet={max_bet} en tu config).")
                 continue
-            if input(f"¿Confirmas apostar {bet}? (s/N): ").strip().lower() != "s":
+            if input(f"¿Confirmas apostar {bet:g}? (s/N): ").strip().lower() != "s":
                 continue
-            if S.get("bet_input"):
-                page.fill(S["bet_input"], str(bet))
-            page.click(S["deal_button"])
+            before = table.read()
+            if table.S.get("bet_input"):
+                table.loc("bet_input").first.fill(str(int(bet) if bet.is_integer() else bet))
+            table.click("deal_button")
             rounds += 1
-            cnt["round"] += 1
-
-            # --- JUEGO: decisiones de estrategia básica -----------------------
-            t0 = time.time()
-            last_state = None
-            while time.time() - t0 < tmo:
-                time.sleep(poll)
-                scan(page)
-                if S.get("round_over") and page.locator(S["round_over"]).count() > 0 \
-                        and page.locator(S["round_over"]).first.is_visible():
-                    scan(page)
-                    print("Ronda terminada:", page.locator(S["round_over"]).first.inner_text()[:120])
-                    break
-                dealer = read_cards(page.locator(S["dealer_cards"]))
-                hand_loc = page.locator(S.get("active_hand") or S["player_hands"]).first
-                if hand_loc.count() == 0 or not dealer:
-                    continue
-                mine = read_cards(hand_loc.locator(S["hand_cards"]))
-                if len(mine) < 2:
-                    continue
-                state = (tuple(dealer), tuple(mine))
-                if state == last_state:
-                    continue
-                if hand_total(mine)[0] >= 21:
-                    last_state = state
-                    continue
-                can_d = S.get("double") and page.locator(S["double"]).count() > 0 \
-                    and page.locator(S["double"]).first.is_enabled()
-                can_s = S.get("split") and page.locator(S["split"]).count() > 0 \
-                    and page.locator(S["split"]).first.is_enabled()
-                tc_live = cnt["rc"] / (max(decks * 52 - cnt["seen"], 13) / 52)
-                act = policy_action(mine, dealer[0], bool(can_d), bool(can_s), tc_live, overrides)
-                key = {"H": "hit", "S": "stand", "D": "double", "P": "split"}[act]
-                print(f"Crupier {dealer[0]} | Tú {mine} ({hand_total(mine)[0]}) -> {key.upper()}   [RC {cnt['rc']:+d}]")
-                time.sleep(random.uniform(dmin, dmax))
-                if a.advice_only:
-                    input("  (modo consejo) haz la jugada tú y pulsa ENTER... ")
-                else:
-                    page.click(S[key])
-                last_state = state
-                scan(page)
-            else:
-                print("Tiempo agotado esperando el fin de la ronda.")
+            count.new_round()
+            end = play_online_round(table, count, decide, cfg, a.advice_only, before)
+            if not end or not mem:
+                continue
+            dealer, hands, doubled = end
+            res, units = settle(hands, dealer, doubled)
+            vals = [[card_val(c) for c in h] for h in hands]
+            dv = [card_val(c) for c in dealer]
+            played = any(hand_total(h)[0] <= 21 for h in hands) and "blackjack" not in res
+            for x in mem.learn([v for h in vals for v in h] + dv, dv, played, res, units,
+                               {"hands": vals, "bet": bet}):
+                print("  [aprendido]", x)
+            print(f"  {', '.join(res)} ({units:+g} apuestas)")
         ctx.close()
     print(f"Rondas jugadas: {rounds}")
+    if mem:
+        print("\n" + mem.report())
 
 
 def mode_casa(a):
     """El agente (a.bankroll) juega contra la casa (a.house). La apuesta la pones TÚ cada ronda."""
     g = Game(a.bankroll, a.decks, a.seed, True, verbose=True)
-    g.decider = make_decider(load_policy(a.policy))
+    mem = attach_memory(g, a, "local")
     start, house0 = g.bankroll, a.house
     stats, wagered, curve = Counter(), 0.0, [g.bankroll]
     m = lambda x: f"${x:,.0f}"
@@ -781,6 +941,16 @@ def mode_casa(a):
     house = house0 - (g.bankroll - start)
     print(f"\nSaldo final -> Agente {m(g.bankroll)} | Casa {m(house)}")
     print_summary(g, stats, wagered, start, curve, {})
+    if mem:
+        print("\n" + mem.report())
+
+
+def mode_memoria(a):
+    names = sorted(f[:-5] for f in os.listdir(a.memory) if f.endswith(".json")) if os.path.isdir(a.memory) else []
+    if not names:
+        print(f"Aún no hay nada aprendido en {a.memory}/")
+    for n in names:
+        print(Memory(n, a.memory).report() + "\n")
 
 
 def main():
@@ -821,13 +991,21 @@ def main():
     o.add_argument("--policy", help="JSON de 'learn' con desviaciones aprendidas")
     o.add_argument("--url", help="sobrescribe la url del config")
     o.add_argument("--advice-only", action="store_true", help="solo recomienda; tú haces clic")
+    o.add_argument("--check", action="store_true", help="muestra qué lee cada selector, sin jugar")
     o.add_argument("--init", action="store_true", help="escribe un site.json de ejemplo y sale")
+    for p in (sub.choices["step"], c, o, sub.add_parser("memoria", help="muestra lo aprendido por sitio")):
+        p.add_argument("--memory", default="memory", help="carpeta de la memoria")
+        p.add_argument("--no-memory", action="store_true", help="tabla fija, sin aprender")
     a = ap.parse_args(sys.argv[1:] or ["casa"])  # sin argumentos: mesa contra la casa
     if a.mode == "online" and a.init:
-        json.dump(EXAMPLE_CONFIG, open(a.config, "w", encoding="utf-8"), indent=2)
+        if os.path.exists(a.config):
+            sys.exit(f"{a.config} ya existe; no lo sobrescribo. Usa --config otro.json")
+        with open(a.config, "w", encoding="utf-8") as f:
+            json.dump(EXAMPLE_CONFIG, f, indent=2, ensure_ascii=False)
         print(f"Config de ejemplo escrito en {a.config}")
         return
-    {"step": mode_step, "sim": mode_sim, "casa": mode_casa, "learn": mode_learn, "online": mode_online}[a.mode](a)
+    {"step": mode_step, "sim": mode_sim, "casa": mode_casa, "learn": mode_learn, "online": mode_online,
+     "memoria": mode_memoria}[a.mode](a)
 
 
 if __name__ == "__main__":

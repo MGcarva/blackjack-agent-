@@ -20,9 +20,12 @@
   "action_timeout_seconds": 60,
   "max_bet": 100,
   "decks": 6,
+  "shuffle_every_round": true,
+  "dealer_hits_soft_17": false,
+  "frame": "",
   "action_delay_seconds": [
     0.8,
     1.8
   ],
-  "_notas": "card_source: text | aria-label | alt | title | class. Las cartas deben resolverse a A,2-10,J,Q,K."
+  "_notas": "card_source: text | aria-label | alt | title | class. Las cartas deben resolverse a A,2-10,J,Q,K. frame: selector del iframe si la mesa está dentro de uno. shuffle_every_round: true si barajan en cada mano (lo normal en juegos gratis)."
 }

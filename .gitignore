@@ -2,3 +2,4 @@ __pycache__/
 *.pyc
 browser_profile/
 .env
+memory/

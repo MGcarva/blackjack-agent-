@@ -1,0 +1,38 @@
+<!doctype html><meta charset="utf-8"><title>Mesa de prueba</title>
+<!-- Mesa mínima para probar el modo online sin ningún sitio real.
+     ?seed=N  semilla · ?h17=1  el crupier pide con 17 blando · ?rig=8,6,8,10,...  primeras cartas
+     Orden de reparto: jugador, crupier, jugador, oculta. -->
+<style>body{font:18px sans-serif;background:#165;color:#fff;padding:2em}.card{display:inline-block;background:#fff;color:#111;padding:.6em;margin:.2em;border-radius:4px}.active{outline:2px solid gold}.hand,.dealer{margin:1em 0;min-height:3em}</style>
+<div class="dealer"></div><div class="player"></div><p class="result" hidden></p>
+<input class="bet" type="number" value="10"><button class="deal">Repartir</button>
+<button class="hit" disabled>Pedir</button><button class="stand" disabled>Plantarse</button>
+<button class="double" disabled>Doblar</button><button class="split" disabled>Dividir</button>
+<script>
+const q=new URLSearchParams(location.search), $=s=>document.querySelector(s), R="A 2 3 4 5 6 7 8 9 10 J Q K".split(" ");
+let seed=+(q.get("seed")||Date.now()%1e9), rig=(q.get("rig")||"").split(",").filter(Boolean);
+const rnd=()=>{seed=(seed*1664525+1013904223)%4294967296;return seed/4294967296};
+const draw=()=>rig.shift()||R[Math.floor(rnd()*13)];
+const val=c=>c=="A"?11:+c||10;
+const tot=h=>{let t=h.reduce((a,c)=>a+val(c),0),n=h.filter(c=>c=="A").length;while(t>21&&n){t-=10;n--}return[t,n>0]};
+let D=[],H=[],i=0,on=false; window.finals=[];
+const card=(c,hid)=>`<span class="card${hid?" back":""}">${hid?"":c+"♠"}</span>`;
+function draw_(){
+  $(".dealer").innerHTML=D.map((c,k)=>card(c,on&&k==1)).join("");
+  $(".player").innerHTML=H.map((h,k)=>`<div class="hand${on&&k==i?" active":""}">${h.map(c=>card(c)).join("")}</div>`).join("");
+  const h=H[i]||[]; $(".hit").disabled=$(".stand").disabled=!on;
+  $(".double").disabled=!(on&&h.length==2); $(".split").disabled=!(on&&h.length==2&&val(h[0])==val(h[1])&&H.length<4);
+}
+function end(){on=false;
+  const nat=H.length==1&&H[0].length==2&&tot(H[0])[0]==21;
+  if(!nat&&H.some(h=>tot(h)[0]<=21))for(;;){const[t,s]=tot(D);if(t>17||(t==17&&!(s&&q.get("h17"))))break;D.push(draw())}
+  finals.push({D:[...D],H:H.map(h=>[...h])});draw_();$(".result").textContent="Fin de la ronda "+finals.length;$(".result").hidden=false}
+function next(){while(i<H.length&&tot(H[i])[0]>=21)i++; i>=H.length?end():draw_()}
+$(".deal").onclick=()=>{if(on)return; setTimeout(()=>{ // retardo: la mesa anterior sigue visible un momento
+  $(".result").hidden=true; H=[[draw()]];D=[draw()];H[0].push(draw());D.push(draw());i=0;on=true;
+  tot(D)[0]==21||tot(H[0])[0]==21?end():draw_()},60)};
+$(".hit").onclick=()=>{H[i].push(draw());next()};
+$(".stand").onclick=()=>{i++;next()};
+$(".double").onclick=()=>{H[i].push(draw());i++;next()};
+$(".split").onclick=()=>{const c=H[i].pop();H.splice(i+1,0,[c,draw()]);H[i].push(draw());next()};
+draw_();
+</script>
